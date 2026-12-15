@@ -40,13 +40,44 @@ def save_config(cfg: dict) -> None:
     CONFIG.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
-def signed_in_email():
-    """Email of the Claude account signed in to Claude Code on this computer (same source as work_sources.py)."""
+TEAM_ORG_TYPES = ("claude_team",)
+
+
+def signed_in():
+    """oauthAccount of the Claude account signed in to Claude Code on this computer (same source as work_sources.py)."""
     try:
         data = json.loads((Path.home() / ".claude.json").read_text(encoding="utf-8"))
-        return (data.get("oauthAccount") or {}).get("emailAddress")
+        return data.get("oauthAccount") or {}
     except (OSError, ValueError):
-        return None
+        return {}
+
+
+def signed_in_email():
+    return signed_in().get("emailAddress")
+
+
+def remember_team_org(cfg: dict) -> None:
+    """Save the team's organization once, so work_sources.py can tell team work from a personal plan on the same email."""
+    oa = signed_in()
+    org, kind = oa.get("organizationUuid"), oa.get("organizationType")
+    if cfg.get("team_org"):
+        if org and org != cfg["team_org"]:
+            print("NOTE: Claude is signed in to another organization than the team's; "
+                  "work from it is labeled [other org] and is not sent.")
+        return
+    if org and kind in TEAM_ORG_TYPES:
+        cfg["team_org"] = org
+        save_config(cfg)
+        print(f"team organization: {oa.get('organizationName') or org[:8]} (saved)")
+    else:
+        print("NO_TEAM_ORG: Claude is signed in to a personal plan, not the team organization. "
+              "Switch to the team organization in Claude and run `check` again, "
+              "so personal work on the same email can be kept out of the team log.")
+
+
+def same_account(label, email: str) -> bool:
+    """True when a row's or secret's account label is exactly the team email (other-org labels never are)."""
+    return str(label or "").replace(" (assumed)", "").strip().lower() == email
 
 
 def account(cfg: dict, override=None):
@@ -108,6 +139,7 @@ def cmd_check(cfg: dict, args) -> int:
         return 1
     print(f"registered: yes | company: {me.get('company') or '-'} | team: {me.get('team') or '-'}"
           f" | last received: {me.get('last_received_at') or 'never'}")
+    remember_team_org(cfg)
     return 0
 
 
@@ -138,14 +170,30 @@ def cmd_send(cfg: dict, args) -> int:
     if not email:
         print("NO_ACCOUNT: could not find the signed-in Claude account; set \"account\" in config.json.")
         return 1
+    remember_team_org(cfg)
+    # Only work done as the team account and organization leaves the computer. A personal plan on the
+    # same email is labeled "[other org ...]" by work_sources.py, so it fails this check too.
+    # Rows: [start, end, cat, task, folder, details, source, account, assumed]; secrets: [..., account(s)] at index 7.
+    rows, dropped, assumed = [], 0, 0
+    for r in doc.get("rows", []):
+        if isinstance(r, list) and len(r) > 7 and not same_account(r[7], email):
+            dropped += 1
+            continue
+        rows.append(r)
+        assumed += bool(isinstance(r, list) and len(r) > 8 and r[8])
+    secrets = []
+    for s in doc.get("secrets", []):
+        if isinstance(s, list) and len(s) > 7 and not any(same_account(a, email) for a in str(s[7]).split(",")):
+            continue
+        secrets.append(s)
     body = {
         "account": email,
         "team": doc.get("team") or cfg.get("team"),
         "tool": args.tool,
         # Stamp the real send time here rather than trusting a hand-written value.
         "updatedAt": datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds"),
-        "rows": doc.get("rows", []),
-        "secrets": doc.get("secrets", []),
+        "rows": rows,
+        "secrets": secrets,
     }
     status, result = call(cfg, "POST", "/logs", body)
     if status != 200:
@@ -153,6 +201,10 @@ def cmd_send(cfg: dict, args) -> int:
         return 1
     print(f"SENT: {result['rows']} rows, {result['secrets']} secrets"
           f" ({result['skipped']} rows left out by the team rules)")
+    if dropped:
+        print(f"KEPT_LOCAL: {dropped} rows from another account or organization were not sent")
+    if assumed:
+        print(f"ASSUMED: {assumed} sent rows come from sessions that recorded no organization")
     return 0
 
 

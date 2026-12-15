@@ -100,24 +100,42 @@ def read_transcript(path):
 
 
 def current_account():
-    """(account uuid, email) of the Claude account signed in to Claude Code on this computer."""
+    """(account uuid, email, organization uuid) of the Claude account signed in to Claude Code on this computer."""
     try:
         oa = json.load(open(os.path.join(HOME, ".claude.json"), encoding="utf-8")).get("oauthAccount") or {}
     except (ValueError, OSError):
         oa = {}
-    return oa.get("accountUuid"), oa.get("emailAddress")
+    return oa.get("accountUuid"), oa.get("emailAddress"), oa.get("organizationUuid")
 
 
-CUR_UUID, CUR_EMAIL = current_account()
+def team_org():
+    """Organization whose work belongs to the team: the one saved when joining the team server, else the signed-in one."""
+    try:
+        cfg = json.load(open(os.path.join(HOME, ".claude", "claude-work-log", "config.json"), encoding="utf-8"))
+    except (ValueError, OSError):
+        cfg = {}
+    return cfg.get("team_org") or CUR_ORG
 
 
-def account_label(uuid=None, email=None):
-    """Best account name for a session. '(assumed)' marks sessions that recorded no account."""
-    if email:
-        return email
-    if uuid:
-        return CUR_EMAIL if uuid == CUR_UUID and CUR_EMAIL else f"account {uuid[:8]}"
-    return f"{CUR_EMAIL} (assumed)" if CUR_EMAIL else "unknown"
+CUR_UUID, CUR_EMAIL, CUR_ORG = current_account()
+TEAM_ORG = team_org()
+
+
+def account_label(uuid=None, email=None, org=None):
+    """Best account name for a session.
+
+    One email can belong to several organizations (a personal plan and a team), so the
+    organization decides whose work a session is. A session from another organization gets
+    ' [other org xxxxxxxx]' after the email, so it never matches the team email. '(assumed)'
+    marks sessions that recorded no organization: their owner cannot be told apart.
+    """
+    name = email or (CUR_EMAIL if uuid and uuid == CUR_UUID else None) or (f"account {uuid[:8]}" if uuid else None)
+    if not org:
+        return f"{name or CUR_EMAIL or 'unknown'} (assumed)"
+    name = name or CUR_EMAIL or "unknown"
+    if TEAM_ORG and org != TEAM_ORG:
+        return f"{name} [other org {org[:8]}]"
+    return name
 
 
 def code_sessions():
@@ -125,7 +143,7 @@ def code_sessions():
         items = read_transcript(path)
         if items is None:
             continue
-        cwd = title = uuid = None
+        cwd = title = uuid = org = None
         for line in open(path, encoding="utf-8", errors="ignore"):
             try:
                 o = json.loads(line)
@@ -134,8 +152,11 @@ def code_sessions():
             cwd = cwd or o.get("cwd")
             title = title or o.get("summary") or o.get("aiTitle")
             uuid = uuid or o.get("accountUuid") or o.get("ownerAccountUuid")
+            # Newer sessions record the organization as a "credential_org" attachment
+            att = o.get("attachment") if isinstance(o.get("attachment"), dict) else {}
+            org = org or o.get("organizationUuid") or att.get("organizationUuid")
         yield {"source": "Code", "folder": os.path.basename((cwd or "").rstrip("\\/")) or "-", "title": title,
-               "account": account_label(uuid), "items": items}
+               "account": account_label(uuid, org=org), "items": items}
 
 
 def cowork_sessions():
@@ -165,11 +186,13 @@ def cowork_sessions():
                 items = [(local_dt(meta["createdAt"]), "prompt", meta["initialMessage"])]
             folders = meta.get("userSelectedFolders") or []
             folder = os.path.basename(str(folders[0]).rstrip("\\/")) if folders else "Cowork"
-            # Cowork keeps sessions under a folder named after the account uuid
+            # Cowork keeps sessions under <account uuid>/<organization uuid>/
             parts = os.path.normpath(meta_path).split(os.sep)
-            uuid = parts[parts.index("local-agent-mode-sessions") + 1] if "local-agent-mode-sessions" in parts else None
+            i = parts.index("local-agent-mode-sessions") if "local-agent-mode-sessions" in parts else -1
+            uuid = parts[i + 1] if i >= 0 and i + 1 < len(parts) - 1 else None
+            org = parts[i + 2] if i >= 0 and i + 2 < len(parts) - 1 else None
             yield {"source": "Cowork", "folder": folder, "title": meta.get("title"),
-                   "account": account_label(uuid, meta.get("emailAddress")), "items": sorted(items, key=lambda x: x[0])}
+                   "account": account_label(uuid, meta.get("emailAddress"), org), "items": sorted(items, key=lambda x: x[0])}
 
 
 def chat_sessions(export_path):
@@ -186,9 +209,9 @@ def chat_sessions(export_path):
         convs = json.load(open(export_path, encoding="utf-8"))
         upath = os.path.join(os.path.dirname(export_path), "users.json")
         users = json.load(open(upath, encoding="utf-8")) if os.path.isfile(upath) else []
-    # The export's users.json names the account the export came from
+    # The export's users.json names the account the export came from, but not the organization
     email = next((u.get("email_address") for u in users if isinstance(u, dict) and u.get("email_address")), None)
-    account = email or "claude.ai export"
+    account = f"{email} (assumed)" if email else "claude.ai export"
     for c in convs:
         items = []
         for m in c.get("chat_messages", []):
