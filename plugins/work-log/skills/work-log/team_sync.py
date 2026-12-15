@@ -75,9 +75,15 @@ def remember_team_org(cfg: dict) -> None:
               "so personal work on the same email can be kept out of the team log.")
 
 
-def same_account(label, email: str) -> bool:
-    """True when a row's or secret's account label is exactly the team email (other-org labels never are)."""
-    return str(label or "").replace(" (assumed)", "").strip().lower() == email
+def same_account(label, email: str, strict: bool = False) -> bool:
+    """True when a row's or secret's account label is exactly the team email (other-org labels never are).
+
+    strict: an "(assumed)" label never matches, since its organization is unknown.
+    """
+    label = str(label or "").strip().lower()
+    if strict and label.endswith("(assumed)"):
+        return False
+    return label.replace(" (assumed)", "").strip() == email
 
 
 def account(cfg: dict, override=None):
@@ -172,18 +178,21 @@ def cmd_send(cfg: dict, args) -> int:
         return 1
     remember_team_org(cfg)
     # Only work done as the team account and organization leaves the computer. A personal plan on the
-    # same email is labeled "[other org ...]" by work_sources.py, so it fails this check too.
+    # same email is labeled "[other org ...]" by work_sources.py, so it fails this check too. Rows whose
+    # organization was not recorded ("assumed") cannot be told apart from personal work, so they stay too.
     # Rows: [start, end, cat, task, folder, details, source, account, assumed]; secrets: [..., account(s)] at index 7.
     rows, dropped, assumed = [], 0, 0
     for r in doc.get("rows", []):
+        if isinstance(r, list) and len(r) > 8 and r[8]:
+            assumed += 1
+            continue
         if isinstance(r, list) and len(r) > 7 and not same_account(r[7], email):
             dropped += 1
             continue
         rows.append(r)
-        assumed += bool(isinstance(r, list) and len(r) > 8 and r[8])
     secrets = []
     for s in doc.get("secrets", []):
-        if isinstance(s, list) and len(s) > 7 and not any(same_account(a, email) for a in str(s[7]).split(",")):
+        if isinstance(s, list) and len(s) > 7 and not any(same_account(a, email, strict=True) for a in str(s[7]).split(",")):
             continue
         secrets.append(s)
     body = {
@@ -204,7 +213,7 @@ def cmd_send(cfg: dict, args) -> int:
     if dropped:
         print(f"KEPT_LOCAL: {dropped} rows from another account or organization were not sent")
     if assumed:
-        print(f"ASSUMED: {assumed} sent rows come from sessions that recorded no organization")
+        print(f"ASSUMED_KEPT_LOCAL: {assumed} rows from sessions that recorded no organization were not sent")
     return 0
 
 
